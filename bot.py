@@ -1,4 +1,4 @@
-# bot.py - Telegram Bot VIP - Tool Tài Xỉu & Acc Liên Quân (Python + PostgreSQL)
+# bot.py - Telegram Bot VIP (Python + psycopg3 + PostgreSQL)
 import random
 import string
 import time
@@ -8,8 +8,11 @@ import base64
 import json
 import os
 from datetime import datetime
-import psycopg2
-from psycopg2 import pool, sql
+
+# psycopg3
+import psycopg
+from psycopg_pool import ConnectionPool
+
 from telebot import TeleBot
 from telebot.types import (
     ReplyKeyboardMarkup, KeyboardButton, ForceReply,
@@ -30,162 +33,128 @@ BANK_ACCOUNT = {
 
 HISTORY_API_URL = "http://160.191.243.112/historyapimbbankv2/40590afd4ddff545b8820afbf9d36345"
 ACC_RANDOM_FILE = "accrandom.txt"
-
-# PostgreSQL connection string (Render internal)
 DB_URL = "postgresql://nvghdz201:a01V75jEHDFa7ejCIwxPWCadp1QOEIfm@dpg-d96i8ff7f7vs73dmvbi0-a/dvdbname"
 
-# ==================== BOT ====================
 bot = TeleBot(TOKEN, parse_mode="HTML")
 
 # ==================== DATABASE POOL ====================
-db_pool = psycopg2.pool.ThreadedConnectionPool(5, 20, dsn=DB_URL)
+pool = ConnectionPool(conninfo=DB_URL, min_size=5, max_size=20)
 
 def init_db():
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                balance INTEGER DEFAULT 0,
-                tool_purchased BOOLEAN DEFAULT FALSE
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                id SERIAL PRIMARY KEY,
-                user_id BIGINT,
-                amount INTEGER,
-                tx_code VARCHAR(50),
-                transaction_date TEXT,
-                raw_json TEXT,
-                note TEXT,
-                created_at TIMESTAMP DEFAULT NOW()
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS custom_accounts (
-                id SERIAL PRIMARY KEY,
-                code VARCHAR(20) UNIQUE,
-                username TEXT,
-                password TEXT,
-                price INTEGER,
-                photos TEXT,
-                sold BOOLEAN DEFAULT FALSE,
-                created_at TIMESTAMP DEFAULT NOW()
-            )
-        """)
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    balance INTEGER DEFAULT 0,
+                    tool_purchased BOOLEAN DEFAULT FALSE
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT,
+                    amount INTEGER,
+                    tx_code VARCHAR(50),
+                    transaction_date TEXT,
+                    raw_json TEXT,
+                    note TEXT,
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS custom_accounts (
+                    id SERIAL PRIMARY KEY,
+                    code VARCHAR(20) UNIQUE,
+                    username TEXT,
+                    password TEXT,
+                    price INTEGER,
+                    photos TEXT,
+                    sold BOOLEAN DEFAULT FALSE,
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            conn.commit()
 
 init_db()
 
-# ==================== HELPERS DB ====================
+# ==================== DB HELPERS ====================
 def get_user(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM users WHERE user_id = %s", (user_id,))
-        row = cur.fetchone()
-        return row  # (user_id, username, first_name, balance, tool_purchased)
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE user_id = %s", (user_id,))
+            return cur.fetchone()
 
 def create_or_update_user(user_id, username, first_name):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO users (user_id, username, first_name, balance)
-            VALUES (%s, %s, %s, 0)
-            ON CONFLICT (user_id) DO UPDATE SET
-                username = EXCLUDED.username,
-                first_name = EXCLUDED.first_name
-        """, (user_id, username, first_name))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO users (user_id, username, first_name, balance)
+                VALUES (%s, %s, %s, 0)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name
+            """, (user_id, username, first_name))
+            conn.commit()
 
 def update_balance(user_id, amount):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
+            conn.commit()
 
 def get_balance(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT balance FROM users WHERE user_id = %s", (user_id,))
-        row = cur.fetchone()
-        return row[0] if row else 0
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT balance FROM users WHERE user_id = %s", (user_id,))
+            row = cur.fetchone()
+            return row[0] if row else 0
 
 def add_transaction(user_id, amount, tx_code, transaction_date, raw_json, note=None):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO transactions (user_id, amount, tx_code, transaction_date, raw_json, note)
-            VALUES (%s, %s, %s, %s, %s, %s)
-        """, (user_id, amount, tx_code, transaction_date, raw_json, note))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO transactions (user_id, amount, tx_code, transaction_date, raw_json, note)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (user_id, amount, tx_code, transaction_date, raw_json, note))
+            conn.commit()
 
 def get_user_transactions(user_id, limit=10):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT amount, tx_code, transaction_date, note, created_at
-            FROM transactions
-            WHERE user_id = %s
-            ORDER BY created_at DESC
-            LIMIT %s
-        """, (user_id, limit))
-        return cur.fetchall()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT amount, tx_code, transaction_date, note, created_at
+                FROM transactions
+                WHERE user_id = %s
+                ORDER BY created_at DESC
+                LIMIT %s
+            """, (user_id, limit))
+            return cur.fetchall()
 
 def get_total_stats():
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT COUNT(DISTINCT user_id), COALESCE(SUM(amount), 0)
-            FROM transactions WHERE amount > 0
-        """)
-        total_users, total_revenue = cur.fetchone()
-        return total_users, total_revenue
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT COUNT(DISTINCT user_id), COALESCE(SUM(amount), 0)
+                FROM transactions WHERE amount > 0
+            """)
+            total_users, total_revenue = cur.fetchone()
+            return total_users, total_revenue
 
 def has_purchased_tool(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT tool_purchased FROM users WHERE user_id = %s", (user_id,))
-        row = cur.fetchone()
-        return row and row[0]
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tool_purchased FROM users WHERE user_id = %s", (user_id,))
+            row = cur.fetchone()
+            return row[0] if row else False
 
 def purchase_tool(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE users SET tool_purchased = TRUE WHERE user_id = %s", (user_id,))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET tool_purchased = TRUE WHERE user_id = %s", (user_id,))
+            conn.commit()
 
 # ==================== ACC RANDOM ====================
 random_acc_list = []
@@ -217,49 +186,37 @@ def get_random_account():
 
 # ==================== CUSTOM ACCOUNTS ====================
 def add_custom_account(username, password, price, photos_list):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT MAX(id) FROM custom_accounts")
-        max_id = cur.fetchone()[0] or 0
-        new_id = max_id + 1
-        code = f"ACC{new_id:04d}"
-        photos_str = ",".join(photos_list) if photos_list else ""
-        cur.execute(
-            "INSERT INTO custom_accounts (code, username, password, price, photos) VALUES (%s, %s, %s, %s, %s)",
-            (code, username, password, price, photos_str)
-        )
-        conn.commit()
-        return code
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT MAX(id) FROM custom_accounts")
+            max_id = cur.fetchone()[0] or 0
+            new_id = max_id + 1
+            code = f"ACC{new_id:04d}"
+            photos_str = ",".join(photos_list) if photos_list else ""
+            cur.execute(
+                "INSERT INTO custom_accounts (code, username, password, price, photos) VALUES (%s, %s, %s, %s, %s)",
+                (code, username, password, price, photos_str)
+            )
+            conn.commit()
+            return code
 
 def get_available_custom_accounts():
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT code, username, price FROM custom_accounts WHERE sold = FALSE ORDER BY id")
-        return cur.fetchall()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT code, username, price FROM custom_accounts WHERE sold = FALSE ORDER BY id")
+            return cur.fetchall()
 
 def get_custom_account_by_code(code):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM custom_accounts WHERE code = %s AND sold = FALSE", (code,))
-        return cur.fetchone()  # (id, code, username, password, price, photos, sold, created_at)
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM custom_accounts WHERE code = %s AND sold = FALSE", (code,))
+            return cur.fetchone()
 
 def mark_custom_sold(code):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE custom_accounts SET sold = TRUE WHERE code = %s", (code,))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE custom_accounts SET sold = TRUE WHERE code = %s", (code,))
+            conn.commit()
 
 # ==================== VIETQR & PAYMENT ====================
 def generate_tx_code():
@@ -334,11 +291,11 @@ def process_payment_success(user_id, tx):
     notify_admin(user_id, amount, tx_code, raw_json)
 
 def monitor_payment(user_id, chat_id, tx_code, amount):
-    # Gửi tin nhắn tạm (sẽ thay QR)
-    placeholder_img = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    # Placeholder ảnh 1x1
+    placeholder = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
     msg = bot.send_photo(
         chat_id,
-        base64.b64decode(placeholder_img),
+        base64.b64decode(placeholder),
         caption=(
             "⏳ <b>ĐANG CHỜ XÁC NHẬN</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -352,7 +309,7 @@ def monitor_payment(user_id, chat_id, tx_code, amount):
         )
     )
 
-    # Tạo QR thực
+    # Tạo QR thật và chỉnh sửa ảnh
     qr_base64 = create_vietqr(amount, tx_code)
     if qr_base64:
         try:
@@ -666,6 +623,8 @@ def go_back(message):
     bot.send_message(message.chat.id, "🔙 Đã quay lại menu chính.", reply_markup=get_main_keyboard(message.from_user.id))
 
 # ==================== TOOL TÀI XỈU ====================
+tool_waiting = {}
+
 @bot.message_handler(func=lambda msg: msg.text == "🧠 Mua Tool Tài Xỉu (80K)")
 def buy_tool(message):
     user_id = message.from_user.id
@@ -713,8 +672,6 @@ def confirm_buy_tool(call: CallbackQuery):
 @bot.callback_query_handler(func=lambda call: call.data == "cancel_buy_tool")
 def cancel_buy_tool(call: CallbackQuery):
     bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text="❌ Đã hủy giao dịch.")
-
-tool_waiting = {}
 
 @bot.message_handler(func=lambda msg: msg.text == "🧠 Dùng Tool Tài Xỉu")
 def use_tool(message):
