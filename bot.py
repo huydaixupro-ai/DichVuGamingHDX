@@ -1,4 +1,4 @@
-# bot.py - Telegram Bot VIP (Python 3.13 + psycopg2 + PostgreSQL)
+# bot.py - Telegram Bot VIP (API Web PHP, tin nhắn đẹp, lệnh admin mở rộng)
 import random
 import string
 import time
@@ -8,9 +8,7 @@ import base64
 import json
 import os
 from datetime import datetime
-
-import psycopg2
-from psycopg2 import pool
+import tempfile
 
 from telebot import TeleBot
 from telebot.types import (
@@ -31,233 +29,103 @@ BANK_ACCOUNT = {
 }
 
 HISTORY_API_URL = "http://160.191.243.112/historyapimbbankv2/40590afd4ddff545b8820afbf9d36345"
-ACC_RANDOM_FILE = "accrandom.txt"
-DB_URL = "postgresql://nvghdz201:a01V75jEHDFa7ejCIwxPWCadp1QOEIfm@dpg-d96i8ff7f7vs73dmvbi0-a/dvdbname"
+API_URL = "https://bot.phammemtaixiu.site"   # <-- Domain web PHP của bạn
+API_KEY = "supersecretkey123"                  # <-- Phải khớp với API_SECRET trong PHP
+HEADERS = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
 bot = TeleBot(TOKEN, parse_mode="HTML")
 
-# ==================== DATABASE POOL ====================
-db_pool = psycopg2.pool.ThreadedConnectionPool(5, 20, dsn=DB_URL)
-
-def init_db():
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                balance INTEGER DEFAULT 0,
-                tool_purchased BOOLEAN DEFAULT FALSE
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                id SERIAL PRIMARY KEY,
-                user_id BIGINT,
-                amount INTEGER,
-                tx_code VARCHAR(50),
-                transaction_date TEXT,
-                raw_json TEXT,
-                note TEXT,
-                created_at TIMESTAMP DEFAULT NOW()
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS custom_accounts (
-                id SERIAL PRIMARY KEY,
-                code VARCHAR(20) UNIQUE,
-                username TEXT,
-                password TEXT,
-                price INTEGER,
-                photos TEXT,
-                sold BOOLEAN DEFAULT FALSE,
-                created_at TIMESTAMP DEFAULT NOW()
-            )
-        """)
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
-
-init_db()
-
-# ==================== DB HELPERS ====================
+# ==================== API HELPERS ====================
 def get_user(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM users WHERE user_id = %s", (user_id,))
-        return cur.fetchone()
-    finally:
-        db_pool.putconn(conn)
+    resp = requests.get(f"{API_URL}/api/user/{user_id}", headers=HEADERS)
+    if resp.status_code == 200:
+        data = resp.json()
+        return (data["user_id"], data.get("username"), data.get("first_name"), data["balance"], data["tool_purchased"])
+    return None
 
 def create_or_update_user(user_id, username, first_name):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO users (user_id, username, first_name, balance)
-            VALUES (%s, %s, %s, 0)
-            ON CONFLICT (user_id) DO UPDATE SET
-                username = EXCLUDED.username,
-                first_name = EXCLUDED.first_name
-        """, (user_id, username, first_name))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    requests.post(f"{API_URL}/api/user", json={
+        "user_id": user_id,
+        "username": username,
+        "first_name": first_name
+    }, headers=HEADERS)
 
 def update_balance(user_id, amount):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    resp = requests.post(f"{API_URL}/api/user/{user_id}/balance", json={"amount": amount}, headers=HEADERS)
+    if resp.status_code == 200:
+        return resp.json()["balance"]
+    return None
 
 def get_balance(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT balance FROM users WHERE user_id = %s", (user_id,))
-        row = cur.fetchone()
-        return row[0] if row else 0
-    finally:
-        db_pool.putconn(conn)
+    user = get_user(user_id)
+    return user[3] if user else 0
 
 def add_transaction(user_id, amount, tx_code, transaction_date, raw_json, note=None):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO transactions (user_id, amount, tx_code, transaction_date, raw_json, note)
-            VALUES (%s, %s, %s, %s, %s, %s)
-        """, (user_id, amount, tx_code, transaction_date, raw_json, note))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+    requests.post(f"{API_URL}/api/transaction", json={
+        "user_id": user_id,
+        "amount": amount,
+        "tx_code": tx_code,
+        "transaction_date": transaction_date,
+        "raw_json": raw_json,
+        "note": note
+    }, headers=HEADERS)
 
 def get_user_transactions(user_id, limit=10):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT amount, tx_code, transaction_date, note, created_at
-            FROM transactions
-            WHERE user_id = %s
-            ORDER BY created_at DESC
-            LIMIT %s
-        """, (user_id, limit))
-        return cur.fetchall()
-    finally:
-        db_pool.putconn(conn)
+    resp = requests.get(f"{API_URL}/api/transactions/{user_id}?limit={limit}", headers=HEADERS)
+    if resp.status_code == 200:
+        txs = resp.json()
+        return [(tx["amount"], tx["tx_code"], tx["transaction_date"], tx.get("note"), tx["created_at"]) for tx in txs]
+    return []
 
 def get_total_stats():
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT COUNT(DISTINCT user_id), COALESCE(SUM(amount), 0)
-            FROM transactions WHERE amount > 0
-        """)
-        total_users, total_revenue = cur.fetchone()
-        return total_users, total_revenue
-    finally:
-        db_pool.putconn(conn)
+    resp = requests.get(f"{API_URL}/api/stats", headers=HEADERS)
+    if resp.status_code == 200:
+        data = resp.json()
+        return data["total_users"], data["total_revenue"]
+    return 0, 0
 
 def has_purchased_tool(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT tool_purchased FROM users WHERE user_id = %s", (user_id,))
-        row = cur.fetchone()
-        return row and row[0]
-    finally:
-        db_pool.putconn(conn)
+    resp = requests.get(f"{API_URL}/api/user/{user_id}/tool", headers=HEADERS)
+    if resp.status_code == 200:
+        return resp.json()["tool_purchased"]
+    return False
 
 def purchase_tool(user_id):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE users SET tool_purchased = TRUE WHERE user_id = %s", (user_id,))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
-
-# ==================== ACC RANDOM ====================
-random_acc_list = []
-acc_lock = threading.Lock()
-
-def load_random_acc():
-    global random_acc_list
-    if os.path.exists(ACC_RANDOM_FILE):
-        with open(ACC_RANDOM_FILE, "r", encoding="utf-8") as f:
-            random_acc_list = [line.strip() for line in f if line.strip() and '|' in line]
-
-def save_random_acc():
-    with open(ACC_RANDOM_FILE, "w", encoding="utf-8") as f:
-        for line in random_acc_list:
-            f.write(line + "\n")
+    requests.post(f"{API_URL}/api/user/{user_id}/tool/purchase", headers=HEADERS)
 
 def get_random_account():
-    global random_acc_list
-    with acc_lock:
-        if not random_acc_list:
-            return None, None
-        chosen = random.choice(random_acc_list)
-        random_acc_list.remove(chosen)
-        save_random_acc()
-        parts = chosen.split('|', 1)
-        if len(parts) == 2:
-            return parts[0].strip(), parts[1].strip()
-        return get_random_account()
+    resp = requests.post(f"{API_URL}/api/account/random", headers=HEADERS)
+    if resp.status_code == 200:
+        data = resp.json()
+        return data["username"], data["password"]
+    return None, None
 
-# ==================== CUSTOM ACCOUNTS ====================
 def add_custom_account(username, password, price, photos_list):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT MAX(id) FROM custom_accounts")
-        max_id = cur.fetchone()[0] or 0
-        new_id = max_id + 1
-        code = f"ACC{new_id:04d}"
-        photos_str = ",".join(photos_list) if photos_list else ""
-        cur.execute(
-            "INSERT INTO custom_accounts (code, username, password, price, photos) VALUES (%s, %s, %s, %s, %s)",
-            (code, username, password, price, photos_str)
-        )
-        conn.commit()
-        return code
-    finally:
-        db_pool.putconn(conn)
+    # photos_list là list đường dẫn file tạm (đã tải về)
+    files = [("photos", (f"photo_{i}.jpg", open(p, "rb"), "image/jpeg")) for i, p in enumerate(photos_list)]
+    resp = requests.post(f"{API_URL}/api/account/custom",
+                         data={"username": username, "password": password, "price": price},
+                         files=files,
+                         headers={"X-API-Key": API_KEY})
+    for _, (_, f, _) in files:
+        f.close()
+    if resp.status_code == 200:
+        return resp.json()["code"]
+    return None
 
 def get_available_custom_accounts():
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT code, username, price FROM custom_accounts WHERE sold = FALSE ORDER BY id")
-        return cur.fetchall()
-    finally:
-        db_pool.putconn(conn)
+    resp = requests.get(f"{API_URL}/api/accounts/custom", headers=HEADERS)
+    if resp.status_code == 200:
+        return resp.json()
+    return []
 
-def get_custom_account_by_code(code):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM custom_accounts WHERE code = %s AND sold = FALSE", (code,))
-        return cur.fetchone()
-    finally:
-        db_pool.putconn(conn)
-
-def mark_custom_sold(code):
-    conn = db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("UPDATE custom_accounts SET sold = TRUE WHERE code = %s", (code,))
-        conn.commit()
-    finally:
-        db_pool.putconn(conn)
+def buy_custom_account(code, user_id):
+    resp = requests.post(f"{API_URL}/api/account/custom/buy",
+                         json={"code": code, "user_id": user_id},
+                         headers=HEADERS)
+    if resp.status_code == 200:
+        return resp.json()
+    return None
 
 # ==================== VIETQR & PAYMENT ====================
 def generate_tx_code():
@@ -317,7 +185,7 @@ def process_payment_success(user_id, tx):
     caption = (
         "💎 <b>NẠP TIỀN THÀNH CÔNG</b> 💎\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💵 Số tiền: <b>{amount:,} VND</b>\n"
+        f"💰 Số tiền: <b>{amount:,} VND</b>\n"
         f"🧾 Mã GD: <code>{tx_code}</code>\n"
         f"🕒 Thời gian: {transaction_date}\n\n"
         "🎉 Cảm ơn bạn đã sử dụng dịch vụ VIP!"
@@ -546,7 +414,7 @@ def transaction_history(message):
     if not txs:
         bot.send_message(message.chat.id, "📋 Bạn chưa có giao dịch nào.")
         return
-    text = "📋 <b>LỊCH SỬ GIAO DỊCH GẦN ĐÂY</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+    text = "📋 <b>LỊCH SỬ GIAO DỊCH GẦN ĐÂY</b>\n" + "━"*30 + "\n"
     for tx in txs:
         amount, tx_code, tx_date, note, _ = tx
         sign = "+" if amount > 0 else ""
@@ -606,7 +474,10 @@ def list_custom_accs(message):
         bot.send_message(message.chat.id, "🎯 Hiện chưa có acc tự chọn nào.", reply_markup=buy_acc_keyboard())
         return
     markup = InlineKeyboardMarkup()
-    for code, username, price in accs:
+    for acc in accs:
+        code = acc["code"]
+        username = acc["username"]
+        price = acc["price"]
         markup.add(InlineKeyboardButton(f"{code} - {username} ({price:,}đ)", callback_data=f"buy_custom_{code}"))
     bot.send_message(
         message.chat.id,
@@ -619,40 +490,39 @@ def list_custom_accs(message):
 @bot.callback_query_handler(func=lambda call: call.data.startswith("buy_custom_"))
 def handle_buy_custom(call: CallbackQuery):
     code = call.data.split("_")[2]
-    acc = get_custom_account_by_code(code)
-    if not acc:
-        bot.answer_callback_query(call.id, "Acc không tồn tại hoặc đã bán.", show_alert=True)
-        return
-    _, _, acc_username, acc_password, price, photos_str, _, _ = acc
     user_id = call.from_user.id
-    balance = get_balance(user_id)
-    if balance < price:
-        bot.answer_callback_query(call.id, f"Số dư không đủ! Cần {price:,} VND.", show_alert=True)
+
+    result = buy_custom_account(code, user_id)
+    if not result:
+        bot.answer_callback_query(call.id, "Acc không tồn tại, đã bán hoặc số dư không đủ.", show_alert=True)
         return
-    update_balance(user_id, -price)
-    tx_code = "BUY" + code
-    transaction_date = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    add_transaction(user_id, -price, tx_code, transaction_date, "{}", note=f"Mua acc tự chọn {code}: {acc_username}")
-    mark_custom_sold(code)
+
+    username = result["username"]
+    password = result["password"]
+    photos = result["photos"]  # list filenames
+    price = result["price"]
 
     bot.send_message(
         call.message.chat.id,
         "🎉 <b>MUA ACC TỰ CHỌN THÀNH CÔNG</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 Tài khoản: <code>{acc_username}</code>\n"
-        f"🔒 Mật khẩu: <code>{acc_password}</code>\n"
+        f"👤 Tài khoản: <code>{username}</code>\n"
+        f"🔒 Mật khẩu: <code>{password}</code>\n"
         f"💰 Giá: {price:,} VND\n\n"
         "📸 Ảnh acc sẽ được gửi bên dưới.\n"
         "📹 Quay clip để bảo hành.\n"
         "🆘 Admin: @HuyDaiXuVN"
     )
-    if photos_str:
-        photo_ids = photos_str.split(",")
-        if len(photo_ids) == 1:
-            bot.send_photo(call.message.chat.id, photo_ids[0])
+
+    # Gửi ảnh từ server
+    if photos:
+        media_urls = [f"{API_URL}/uploads/{p}" for p in photos]
+        if len(media_urls) == 1:
+            bot.send_photo(call.message.chat.id, media_urls[0])
         else:
-            media = [InputMediaPhoto(pid) for pid in photo_ids]
-            bot.send_media_group(call.message.chat.id, media)
+            media_group = [InputMediaPhoto(url) for url in media_urls]
+            bot.send_media_group(call.message.chat.id, media_group)
+
     bot.answer_callback_query(call.id, "Mua acc thành công!")
     bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
 
@@ -758,7 +628,7 @@ def contact_admin(message):
         reply_markup=get_main_keyboard(message.from_user.id)
     )
 
-# ==================== ADMIN COMMAND ====================
+# ==================== ADMIN COMMANDS ====================
 waiting_for_photos = {}
 album_collector = {}
 
@@ -825,17 +695,113 @@ def process_addacc_photos(user_id, photo_ids, chat_id):
     info = waiting_for_photos.pop(user_id, None)
     if not info:
         return
-    code = add_custom_account(info["username"], info["password"], info["price"], photo_ids)
-    bot.send_message(
-        chat_id,
-        f"✅ Đã thêm acc tự chọn\n"
-        f"👤 TK: <code>{info['username']}</code>\n"
-        f"💲 Giá: {info['price']:,} VND\n"
-        f"🆔 Mã: <b>{code}</b> - Ảnh: {len(photo_ids)}"
+
+    # Tải ảnh từ Telegram về file tạm
+    temp_files = []
+    for file_id in photo_ids:
+        try:
+            file_info = bot.get_file(file_id)
+            downloaded = bot.download_file(file_info.file_path)
+            fd, tmp_path = tempfile.mkstemp(suffix=".jpg")
+            with os.fdopen(fd, 'wb') as f:
+                f.write(downloaded)
+            temp_files.append(tmp_path)
+        except Exception as e:
+            print(f"Download photo error: {e}")
+
+    # Gửi lên web server
+    code = add_custom_account(info["username"], info["password"], info["price"], temp_files)
+
+    # Xoá file tạm
+    for f in temp_files:
+        try:
+            os.remove(f)
+        except:
+            pass
+
+    if code:
+        bot.send_message(chat_id, f"✅ Đã thêm acc tự chọn\n👤 TK: <code>{info['username']}</code>\n💲 Giá: {info['price']:,} VND\n🆔 Mã: <b>{code}</b> - Ảnh: {len(photo_ids)}")
+    else:
+        bot.send_message(chat_id, "❌ Lỗi khi thêm acc lên server.")
+
+# ----- Lệnh /lenhadmin -----
+@bot.message_handler(commands=["lenhadmin"])
+def lenhadmin_cmd(message):
+    if message.from_user.id != ADMIN_CHAT_ID:
+        bot.reply_to(message, "⛔ Bạn không có quyền.")
+        return
+    text = (
+        "🔑 <b>DANH SÁCH LỆNH ADMIN</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "📌 /addacc &lt;tk&gt; &lt;mk&gt; [giá] - Thêm acc tự chọn kèm ảnh\n"
+        "📌 /addmoney &lt;user_id&gt; &lt;số tiền&gt; - Cộng tiền cho user\n"
+        "📌 /stats - Xem thống kê hệ thống\n"
+        "📌 /lenhadmin - Xem danh sách lệnh này\n\n"
+        "💡 Gửi ảnh sau lệnh /addacc để hoàn tất."
     )
+    bot.reply_to(message, text)
+
+# ----- Lệnh /addmoney -----
+@bot.message_handler(commands=["addmoney"])
+def addmoney_cmd(message):
+    if message.from_user.id != ADMIN_CHAT_ID:
+        bot.reply_to(message, "⛔ Bạn không có quyền.")
+        return
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.reply_to(message, "⚠️ Cú pháp: /addmoney <user_id> <số tiền>")
+        return
+    try:
+        user_id = int(parts[1])
+        amount = int(parts[2])
+    except ValueError:
+        bot.reply_to(message, "❌ ID và số tiền phải là số.")
+        return
+
+    if amount <= 0:
+        bot.reply_to(message, "❌ Số tiền phải dương.")
+        return
+
+    # Kiểm tra user tồn tại
+    user = get_user(user_id)
+    if not user:
+        bot.reply_to(message, "❌ User không tồn tại trong hệ thống.")
+        return
+
+    # Cộng tiền qua API
+    new_balance = update_balance(user_id, amount)
+    if new_balance is None:
+        bot.reply_to(message, "❌ Lỗi cập nhật số dư.")
+        return
+
+    tx_code = "ADMIN" + ''.join(random.choices(string.digits, k=6))
+    transaction_date = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    add_transaction(user_id, amount, tx_code, transaction_date, "{}", note=f"Admin thêm tiền: +{amount:,} VND")
+
+    notify_msg = (
+        f"✅ <b>Đã cộng {amount:,} VND</b> cho user <code>{user_id}</code>\n"
+        f"💰 Số dư mới: <b>{new_balance:,} VND</b>\n"
+        f"🧾 Mã giao dịch: <code>{tx_code}</code>"
+    )
+    bot.reply_to(message, notify_msg)
+
+# ----- Lệnh /stats -----
+@bot.message_handler(commands=["stats"])
+def stats_cmd(message):
+    if message.from_user.id != ADMIN_CHAT_ID:
+        bot.reply_to(message, "⛔ Bạn không có quyền.")
+        return
+    total_users, total_revenue = get_total_stats()
+    text = (
+        "📊 <b>THỐNG KÊ HỆ THỐNG</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Tổng người đã nạp: <b>{total_users}</b>\n"
+        f"💰 Tổng doanh thu: <b>{total_revenue:,} VND</b>\n\n"
+        "🤖 Bot VIP @DichVuGamingHDX_Bot"
+    )
+    bot.reply_to(message, text)
 
 # ==================== KHỞI ĐỘNG ====================
 if __name__ == "__main__":
-    load_random_acc()
-    print(f"💎 Bot VIP đã sẵn sàng! Tổng acc random: {len(random_acc_list)}")
+    print("💎 Bot VIP đã sẵn sàng (API mode)!")
     bot.infinity_polling()
