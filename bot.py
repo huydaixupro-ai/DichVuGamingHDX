@@ -1,25 +1,15 @@
-# bot.py - Bot Telegram VIP + Flask keep-alive (API Web PHP, tối ưu tốc độ)
-import random
-import string
-import time
-import threading
-import requests
-import base64
-import json
-import os
+# bot.py - Bot Telegram VIP (API PHP, domain bot.phammemtaixiu.site)
+import random, string, time, threading, requests, base64, json, os, tempfile
 from datetime import datetime
-import tempfile
-
 from telebot import TeleBot, apihelper
 from telebot.types import (
     ReplyKeyboardMarkup, KeyboardButton, ForceReply,
     InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
     InputMediaPhoto
 )
-
-# ---------- Flask web server ----------
 from flask import Flask
 
+# ---------- Flask keep-alive ----------
 flask_app = Flask(__name__)
 
 @flask_app.route('/')
@@ -37,6 +27,9 @@ def run_flask():
 # ==================== CONFIG ====================
 TOKEN = "8868200147:AAHDjhA4-sPZtUX8PBDAeWalBmKoAhItnfM"
 ADMIN_CHAT_ID = 8771034410
+API_URL = "https://bot.phammemtaixiu.site"
+API_KEY = "supersecretkey123"
+HEADERS = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
 BANK_ACCOUNT = {
     "accountNo": "101072011",
@@ -44,37 +37,29 @@ BANK_ACCOUNT = {
     "acqId": 970422,
     "template": "compact"
 }
-
 HISTORY_API_URL = "http://160.191.243.112/historyapimbbankv2/40590afd4ddff545b8820afbf9d36345"
-API_URL = "https://data.phammemtaixiu.site"   # Web PHP của bạn
-API_KEY = "supersecretkey123"                  # Phải khớp API_SECRET trong PHP
-HEADERS = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
-# Tối ưu Telebot: giảm timeout, tăng luồng
-apihelper.SESSION_TIME_TO_LIVE = 5  # giây
-bot = TeleBot(TOKEN, parse_mode="HTML", num_threads=8, threaded=True)
+# Tối ưu tốc độ phản hồi
+apihelper.SESSION_TIME_TO_LIVE = 5
+bot = TeleBot(TOKEN, parse_mode="HTML", num_threads=16, threaded=True)
 
 # ==================== API HELPERS (có retry) ====================
 def api_call(method, url, **kwargs):
-    """Gọi API với retry đơn giản, trả về response hoặc None."""
-    max_retries = 3
-    for attempt in range(max_retries):
+    for attempt in range(3):
         try:
             if method == 'GET':
-                resp = requests.get(url, headers=HEADERS, timeout=10, **kwargs)
+                resp = requests.get(url, headers=HEADERS, timeout=10)
             elif method == 'POST':
                 resp = requests.post(url, headers=HEADERS, timeout=10, **kwargs)
             else:
                 return None
             if resp.status_code < 500:
                 return resp
-            # Lỗi server 5xx, thử lại
-            time.sleep(1)
-        except Exception as e:
-            if attempt == max_retries - 1:
-                print(f"API call failed after {max_retries} attempts: {url} - {e}")
+            time.sleep(0.5)
+        except:
+            if attempt == 2:
                 return None
-            time.sleep(1)
+            time.sleep(0.5)
     return None
 
 def get_user(user_id):
@@ -86,9 +71,7 @@ def get_user(user_id):
 
 def create_or_update_user(user_id, username, first_name):
     api_call('POST', f"{API_URL}/api/user", json={
-        "user_id": user_id,
-        "username": username,
-        "first_name": first_name
+        "user_id": user_id, "username": username, "first_name": first_name
     })
 
 def update_balance(user_id, amount):
@@ -103,12 +86,8 @@ def get_balance(user_id):
 
 def add_transaction(user_id, amount, tx_code, transaction_date, raw_json, note=None):
     api_call('POST', f"{API_URL}/api/transaction", json={
-        "user_id": user_id,
-        "amount": amount,
-        "tx_code": tx_code,
-        "transaction_date": transaction_date,
-        "raw_json": raw_json,
-        "note": note
+        "user_id": user_id, "amount": amount, "tx_code": tx_code,
+        "transaction_date": transaction_date, "raw_json": raw_json, "note": note
     })
 
 def get_user_transactions(user_id, limit=10):
@@ -165,23 +144,22 @@ def buy_custom_account(code, user_id):
         return resp.json()
     return None
 
-# ==================== VIETQR & PAYMENT (giữ nguyên) ====================
+# ==================== VIETQR & PAYMENT ====================
 def generate_tx_code():
     return "BOT HDX " + ''.join(random.choices(string.ascii_uppercase, k=8))
 
 def create_vietqr(amount, description):
     url = "https://api.vietqr.io/v2/generate"
-    payload = {**BANK_ACCOUNT, "amount": amount, "addInfo": description, "template": "compact"}
+    payload = {**BANK_ACCOUNT, "amount": amount, "addInfo": description}
     try:
         resp = requests.post(url, json=payload, timeout=10)
         data = resp.json()
         qr_base64 = data.get("data", {}).get("qrDataURL", "")
         if qr_base64.startswith("data:image/png;base64,"):
             return qr_base64.replace("data:image/png;base64,", "")
-        return None
     except Exception as e:
         print(f"QR error: {e}")
-        return None
+    return None
 
 def find_transaction(amount, tx_code):
     try:
@@ -190,11 +168,7 @@ def find_transaction(amount, tx_code):
         if data.get("status") != "success":
             return None
         for tx in data.get("transactions", []):
-            if tx.get("type") != "IN":
-                continue
-            if int(tx.get("amount", 0)) != amount:
-                continue
-            if tx_code in tx.get("description", ""):
+            if tx.get("type") == "IN" and int(tx.get("amount", 0)) == amount and tx_code in tx.get("description", ""):
                 return tx
         return None
     except Exception as e:
@@ -220,69 +194,71 @@ def process_payment_success(user_id, tx):
     raw_json = json.dumps(tx, ensure_ascii=False, indent=2)
     add_transaction(user_id, amount, tx_code, transaction_date, raw_json, note="Nạp tiền")
 
-    caption = (
-        "💎 <b>NẠP TIỀN THÀNH CÔNG</b> 💎\n"
+    # Gửi tin nhắn mới thông báo thành công
+    success_msg = (
+        "✅ <b>NẠP TIỀN THÀNH CÔNG!</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"💰 Số tiền: <b>{amount:,} VND</b>\n"
         f"🧾 Mã GD: <code>{tx_code}</code>\n"
-        f"🕒 Thời gian: {transaction_date}\n\n"
+        f"🕒 Thời gian: {transaction_date}\n"
+        f"💳 Số dư hiện tại: <b>{get_balance(user_id):,} VND</b>\n\n"
         "🎉 Cảm ơn bạn đã sử dụng dịch vụ VIP!"
     )
+    bot.send_message(chat_id, success_msg, reply_markup=get_main_keyboard(user_id))
+
+    # Xóa tin nhắn chờ thanh toán (nếu có)
     if message_id:
         try:
-            bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=caption, parse_mode="HTML")
+            bot.delete_message(chat_id, message_id)
         except:
-            bot.send_message(chat_id, caption)
-    else:
-        bot.send_message(chat_id, caption)
+            pass
     notify_admin(user_id, amount, tx_code, raw_json)
 
 def monitor_payment(user_id, chat_id, tx_code, amount):
-    placeholder = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
-    msg = bot.send_photo(
-        chat_id,
-        base64.b64decode(placeholder),
-        caption=(
-            "⏳ <b>ĐANG CHỜ XÁC NHẬN</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 Số tiền: <b>{amount:,} VND</b>\n"
-            f"📝 Nội dung CK: <code>{tx_code}</code>\n"
-            "⏰ Hệ thống tự động kiểm tra mỗi 5 giây...\n\n"
-            "👇 Nếu đã chuyển khoản lâu chưa thấy, bấm nút bên dưới:"
-        ),
-        reply_markup=InlineKeyboardMarkup().add(
-            InlineKeyboardButton("🔄 Kết Nối Lại API Bank", callback_data=f"recheck_{user_id}")
-        )
+    # Tin nhắn chuyên nghiệp có QR + hướng dẫn
+    guidance = (
+        "💳 <b>THANH TOÁN CHUYỂN KHOẢN</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔹 Số tiền: <b>{amount:,} VND</b>\n"
+        f"🔹 Nội dung CK: <code>{tx_code}</code>\n\n"
+        "📌 <b>Các bước thực hiện:</b>\n"
+        "1️⃣ Mở app ngân hàng, quét mã QR bên dưới (hoặc chuyển thủ công).\n"
+        "2️⃣ Nhập <b>chính xác</b> số tiền và nội dung như trên.\n"
+        "3️⃣ Sau khi chuyển, hệ thống tự động kiểm tra và cộng tiền.\n"
+        "   Nếu lâu chưa thấy, bấm nút \"🔄 Kiểm tra lại\".\n\n"
+        "⏳ Trạng thái: <b>Đang chờ thanh toán...</b>"
     )
 
+    # Tạo QR trước
     qr_base64 = create_vietqr(amount, tx_code)
     if qr_base64:
-        try:
-            bot.edit_message_media(
-                media=InputMediaPhoto(media=base64.b64decode(qr_base64)),
-                chat_id=chat_id,
-                message_id=msg.message_id,
-                reply_markup=msg.reply_markup
-            )
-        except Exception as e:
-            print(f"Edit QR error: {e}")
+        photo = base64.b64decode(qr_base64)
+    else:
+        # fallback placeholder nếu lỗi QR
+        photo = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+
+    markup = InlineKeyboardMarkup()
+    markup.add(
+        InlineKeyboardButton("🔄 Kiểm tra lại", callback_data=f"recheck_{user_id}"),
+        InlineKeyboardButton("❌ Hủy giao dịch", callback_data=f"cancel_tx_{user_id}")
+    )
+
+    msg = bot.send_photo(chat_id, photo, caption=guidance, reply_markup=markup)
 
     with tx_lock:
         pending_txs[user_id] = {
             "code": tx_code,
             "amount": amount,
             "chat_id": chat_id,
-            "message_id": msg.message_id,
-            "expired": False,
-            "timer": None
+            "message_id": msg.message_id
         }
 
-    deadline = time.time() + 420
+    deadline = time.time() + 420  # 7 phút
 
     def _check():
         while time.time() < deadline:
             with tx_lock:
-                if user_id not in pending_txs or pending_txs[user_id]["expired"]:
+                if user_id not in pending_txs:
                     return
             tx = find_transaction(amount, tx_code)
             if tx:
@@ -290,18 +266,14 @@ def monitor_payment(user_id, chat_id, tx_code, amount):
                 return
             time.sleep(5)
 
+        # Hết thời gian
         with tx_lock:
             if user_id in pending_txs:
                 del pending_txs[user_id]
         try:
             bot.edit_message_caption(
                 chat_id=chat_id, message_id=msg.message_id,
-                caption=(
-                    "⏰ <b>HẾT THỜI GIAN</b>\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"Mã <code>{tx_code}</code> đã quá 7 phút.\n"
-                    "👉 Vui lòng tạo giao dịch mới nếu bạn vẫn muốn nạp."
-                ),
+                caption="⌛ <b>GIAO DỊCH HẾT HẠN</b>\nVui lòng tạo mới nếu bạn vẫn muốn nạp.",
                 parse_mode="HTML"
             )
         except:
@@ -314,21 +286,34 @@ def monitor_payment(user_id, chat_id, tx_code, amount):
 def handle_recheck(call: CallbackQuery):
     user_id = int(call.data.split("_")[1])
     if call.from_user.id != user_id:
-        bot.answer_callback_query(call.id, "❌ Bạn không phải người thực hiện giao dịch này.", show_alert=True)
+        bot.answer_callback_query(call.id, "❌ Bạn không phải người thực hiện.", show_alert=True)
         return
-
     with tx_lock:
         info = pending_txs.get(user_id)
     if not info:
         bot.answer_callback_query(call.id, "Giao dịch không còn tồn tại.", show_alert=True)
         return
-
     tx = find_transaction(info["amount"], info["code"])
     if tx:
         process_payment_success(user_id, tx)
-        bot.answer_callback_query(call.id, "✅ Đã tìm thấy giao dịch! Nạp tiền thành công.")
+        bot.answer_callback_query(call.id, "✅ Đã tìm thấy giao dịch!")
     else:
-        bot.answer_callback_query(call.id, "⏳ Chưa tìm thấy, hệ thống vẫn đang tiếp tục kiểm tra...", show_alert=True)
+        bot.answer_callback_query(call.id, "⏳ Chưa thấy, vui lòng chờ thêm...", show_alert=True)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cancel_tx_"))
+def handle_cancel_tx(call: CallbackQuery):
+    user_id = int(call.data.split("_")[2])
+    if call.from_user.id != user_id:
+        bot.answer_callback_query(call.id, "❌ Không phải giao dịch của bạn.", show_alert=True)
+        return
+    with tx_lock:
+        if user_id in pending_txs:
+            del pending_txs[user_id]
+            bot.edit_message_caption(chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                     caption="❌ Giao dịch đã bị hủy.")
+            bot.answer_callback_query(call.id, "Đã hủy.")
+        else:
+            bot.answer_callback_query(call.id, "Không có giao dịch đang chờ.")
 
 def notify_admin(user_id, amount, tx_code, raw_json):
     user = get_user(user_id)
@@ -348,8 +333,8 @@ def notify_admin(user_id, amount, tx_code, raw_json):
     )
     try:
         bot.send_message(ADMIN_CHAT_ID, msg)
-    except Exception as e:
-        print(f"Notify admin error: {e}")
+    except:
+        pass
 
 # ==================== KEYBOARDS ====================
 def get_main_keyboard(user_id):
@@ -399,7 +384,7 @@ def start(message):
 def ask_amount(message):
     with tx_lock:
         if message.from_user.id in pending_txs:
-            bot.send_message(message.chat.id, "⚠️ Bạn đang có giao dịch đang chờ xử lý. Vui lòng đợi hoặc bấm nút \"Kết Nối Lại API\" trong tin nhắn chờ.")
+            bot.send_message(message.chat.id, "⚠️ Bạn đang có giao dịch đang chờ xử lý. Vui lòng đợi hoặc hủy giao dịch cũ.")
             return
 
     msg = bot.send_message(
@@ -417,7 +402,7 @@ def process_amount(message):
         if amount < 2000:
             raise ValueError
     except ValueError:
-        bot.send_message(message.chat.id, "❌ Số tiền không hợp lệ. Tối thiểu <b>2.000 VND</b>. Vui lòng nhập lại.", reply_markup=get_main_keyboard(message.from_user.id))
+        bot.send_message(message.chat.id, "❌ Số tiền không hợp lệ. Tối thiểu <b>2.000 VND</b>.", reply_markup=get_main_keyboard(message.from_user.id))
         return
 
     tx_code = generate_tx_code()
@@ -537,7 +522,7 @@ def handle_buy_custom(call: CallbackQuery):
 
     username = result["username"]
     password = result["password"]
-    photos = result["photos"]  # list filenames
+    photos = result["photos"]
     price = result["price"]
 
     bot.send_message(
@@ -552,7 +537,6 @@ def handle_buy_custom(call: CallbackQuery):
         "🆘 Admin: @HuyDaiXuVN"
     )
 
-    # Gửi ảnh từ server
     if photos:
         media_urls = [f"{API_URL}/uploads/{p}" for p in photos]
         if len(media_urls) == 1:
@@ -734,7 +718,6 @@ def process_addacc_photos(user_id, photo_ids, chat_id):
     if not info:
         return
 
-    # Tải ảnh từ Telegram về file tạm
     temp_files = []
     for file_id in photo_ids:
         try:
@@ -791,31 +774,21 @@ def addmoney_cmd(message):
     except ValueError:
         bot.reply_to(message, "❌ ID và số tiền phải là số.")
         return
-
     if amount <= 0:
         bot.reply_to(message, "❌ Số tiền phải dương.")
         return
-
     user = get_user(user_id)
     if not user:
-        bot.reply_to(message, "❌ User không tồn tại trong hệ thống.")
+        bot.reply_to(message, "❌ User không tồn tại.")
         return
-
     new_balance = update_balance(user_id, amount)
     if new_balance is None:
         bot.reply_to(message, "❌ Lỗi cập nhật số dư.")
         return
-
     tx_code = "ADMIN" + ''.join(random.choices(string.digits, k=6))
     transaction_date = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     add_transaction(user_id, amount, tx_code, transaction_date, "{}", note=f"Admin thêm tiền: +{amount:,} VND")
-
-    notify_msg = (
-        f"✅ <b>Đã cộng {amount:,} VND</b> cho user <code>{user_id}</code>\n"
-        f"💰 Số dư mới: <b>{new_balance:,} VND</b>\n"
-        f"🧾 Mã giao dịch: <code>{tx_code}</code>"
-    )
-    bot.reply_to(message, notify_msg)
+    bot.reply_to(message, f"✅ Đã cộng {amount:,} VND cho user <code>{user_id}</code>\n💰 Số dư mới: <b>{new_balance:,} VND</b>")
 
 @bot.message_handler(commands=["stats"])
 def stats_cmd(message):
@@ -823,22 +796,13 @@ def stats_cmd(message):
         bot.reply_to(message, "⛔ Bạn không có quyền.")
         return
     total_users, total_revenue = get_total_stats()
-    text = (
-        "📊 <b>THỐNG KÊ HỆ THỐNG</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👥 Tổng người đã nạp: <b>{total_users}</b>\n"
-        f"💰 Tổng doanh thu: <b>{total_revenue:,} VND</b>\n\n"
-        "🤖 Bot VIP @DichVuGamingHDX_Bot"
-    )
-    bot.reply_to(message, text)
+    bot.reply_to(message, f"📊 <b>THỐNG KÊ</b>\n👥 Người nạp: {total_users}\n💰 Doanh thu: {total_revenue:,} VND")
 
-# ==================== KHỞI ĐỘNG BOT & FLASK ====================
+# ==================== KHỞI ĐỘNG ====================
 if __name__ == "__main__":
-    # Khởi động Flask web server trong thread riêng
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-    print("🌐 Flask keep-alive server started on port", os.environ.get('PORT', 5000))
-
-    print("💎 Bot VIP đã sẵn sàng (API mode, tích hợp Flask)!")
-    # Bắt đầu polling Telegram (chặn main thread)
-    bot.infinity_polling(timeout=60, long_polling_timeout=30)
+    # Flask trong thread
+    threading.Thread(target=run_flask, daemon=True).start()
+    print("🌐 Flask keep-alive started on port", os.environ.get('PORT', 5000))
+    print("💎 Bot VIP đã sẵn sàng!")
+    # Polling tối ưu: interval=0 (không delay giữa các lần poll), timeout=3, long_polling_timeout=5
+    bot.infinity_polling(interval=0, timeout=3, long_polling_timeout=5)
