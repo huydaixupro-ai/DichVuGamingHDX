@@ -1,4 +1,4 @@
-# bot.py - Telegram Bot VIP (API Web PHP, tin nhắn đẹp, lệnh admin mở rộng)
+# bot.py - Bot Telegram VIP + Flask keep-alive (API Web PHP, tối ưu tốc độ)
 import random
 import string
 import time
@@ -10,12 +10,29 @@ import os
 from datetime import datetime
 import tempfile
 
-from telebot import TeleBot
+from telebot import TeleBot, apihelper
 from telebot.types import (
     ReplyKeyboardMarkup, KeyboardButton, ForceReply,
     InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery,
     InputMediaPhoto
 )
+
+# ---------- Flask web server ----------
+from flask import Flask
+
+flask_app = Flask(__name__)
+
+@flask_app.route('/')
+def home():
+    return 'Bot is alive!'
+
+@flask_app.route('/ping')
+def ping():
+    return 'pong'
+
+def run_flask():
+    port = int(os.environ.get('PORT', 5000))
+    flask_app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
 
 # ==================== CONFIG ====================
 TOKEN = "8868200147:AAHDjhA4-sPZtUX8PBDAeWalBmKoAhItnfM"
@@ -29,30 +46,54 @@ BANK_ACCOUNT = {
 }
 
 HISTORY_API_URL = "http://160.191.243.112/historyapimbbankv2/40590afd4ddff545b8820afbf9d36345"
-API_URL = "https://bot.phammemtaixiu.site"   # <-- Domain web PHP của bạn
-API_KEY = "supersecretkey123"                  # <-- Phải khớp với API_SECRET trong PHP
+API_URL = "https://data.phammemtaixiu.site"   # Web PHP của bạn
+API_KEY = "supersecretkey123"                  # Phải khớp API_SECRET trong PHP
 HEADERS = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
-bot = TeleBot(TOKEN, parse_mode="HTML")
+# Tối ưu Telebot: giảm timeout, tăng luồng
+apihelper.SESSION_TIME_TO_LIVE = 5  # giây
+bot = TeleBot(TOKEN, parse_mode="HTML", num_threads=8, threaded=True)
 
-# ==================== API HELPERS ====================
+# ==================== API HELPERS (có retry) ====================
+def api_call(method, url, **kwargs):
+    """Gọi API với retry đơn giản, trả về response hoặc None."""
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            if method == 'GET':
+                resp = requests.get(url, headers=HEADERS, timeout=10, **kwargs)
+            elif method == 'POST':
+                resp = requests.post(url, headers=HEADERS, timeout=10, **kwargs)
+            else:
+                return None
+            if resp.status_code < 500:
+                return resp
+            # Lỗi server 5xx, thử lại
+            time.sleep(1)
+        except Exception as e:
+            if attempt == max_retries - 1:
+                print(f"API call failed after {max_retries} attempts: {url} - {e}")
+                return None
+            time.sleep(1)
+    return None
+
 def get_user(user_id):
-    resp = requests.get(f"{API_URL}/api/user/{user_id}", headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('GET', f"{API_URL}/api/user/{user_id}")
+    if resp and resp.status_code == 200:
         data = resp.json()
         return (data["user_id"], data.get("username"), data.get("first_name"), data["balance"], data["tool_purchased"])
     return None
 
 def create_or_update_user(user_id, username, first_name):
-    requests.post(f"{API_URL}/api/user", json={
+    api_call('POST', f"{API_URL}/api/user", json={
         "user_id": user_id,
         "username": username,
         "first_name": first_name
-    }, headers=HEADERS)
+    })
 
 def update_balance(user_id, amount):
-    resp = requests.post(f"{API_URL}/api/user/{user_id}/balance", json={"amount": amount}, headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('POST', f"{API_URL}/api/user/{user_id}/balance", json={"amount": amount})
+    if resp and resp.status_code == 200:
         return resp.json()["balance"]
     return None
 
@@ -61,73 +102,70 @@ def get_balance(user_id):
     return user[3] if user else 0
 
 def add_transaction(user_id, amount, tx_code, transaction_date, raw_json, note=None):
-    requests.post(f"{API_URL}/api/transaction", json={
+    api_call('POST', f"{API_URL}/api/transaction", json={
         "user_id": user_id,
         "amount": amount,
         "tx_code": tx_code,
         "transaction_date": transaction_date,
         "raw_json": raw_json,
         "note": note
-    }, headers=HEADERS)
+    })
 
 def get_user_transactions(user_id, limit=10):
-    resp = requests.get(f"{API_URL}/api/transactions/{user_id}?limit={limit}", headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('GET', f"{API_URL}/api/transactions/{user_id}?limit={limit}")
+    if resp and resp.status_code == 200:
         txs = resp.json()
         return [(tx["amount"], tx["tx_code"], tx["transaction_date"], tx.get("note"), tx["created_at"]) for tx in txs]
     return []
 
 def get_total_stats():
-    resp = requests.get(f"{API_URL}/api/stats", headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('GET', f"{API_URL}/api/stats")
+    if resp and resp.status_code == 200:
         data = resp.json()
         return data["total_users"], data["total_revenue"]
     return 0, 0
 
 def has_purchased_tool(user_id):
-    resp = requests.get(f"{API_URL}/api/user/{user_id}/tool", headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('GET', f"{API_URL}/api/user/{user_id}/tool")
+    if resp and resp.status_code == 200:
         return resp.json()["tool_purchased"]
     return False
 
 def purchase_tool(user_id):
-    requests.post(f"{API_URL}/api/user/{user_id}/tool/purchase", headers=HEADERS)
+    api_call('POST', f"{API_URL}/api/user/{user_id}/tool/purchase")
 
 def get_random_account():
-    resp = requests.post(f"{API_URL}/api/account/random", headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('POST', f"{API_URL}/api/account/random")
+    if resp and resp.status_code == 200:
         data = resp.json()
         return data["username"], data["password"]
     return None, None
 
 def add_custom_account(username, password, price, photos_list):
-    # photos_list là list đường dẫn file tạm (đã tải về)
     files = [("photos", (f"photo_{i}.jpg", open(p, "rb"), "image/jpeg")) for i, p in enumerate(photos_list)]
-    resp = requests.post(f"{API_URL}/api/account/custom",
-                         data={"username": username, "password": password, "price": price},
-                         files=files,
-                         headers={"X-API-Key": API_KEY})
+    resp = api_call('POST', f"{API_URL}/api/account/custom",
+                    data={"username": username, "password": password, "price": price},
+                    files=files)
     for _, (_, f, _) in files:
         f.close()
-    if resp.status_code == 200:
+    if resp and resp.status_code == 200:
         return resp.json()["code"]
     return None
 
 def get_available_custom_accounts():
-    resp = requests.get(f"{API_URL}/api/accounts/custom", headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('GET', f"{API_URL}/api/accounts/custom")
+    if resp and resp.status_code == 200:
         return resp.json()
     return []
 
 def buy_custom_account(code, user_id):
-    resp = requests.post(f"{API_URL}/api/account/custom/buy",
-                         json={"code": code, "user_id": user_id},
-                         headers=HEADERS)
-    if resp.status_code == 200:
+    resp = api_call('POST', f"{API_URL}/api/account/custom/buy",
+                    json={"code": code, "user_id": user_id})
+    if resp and resp.status_code == 200:
         return resp.json()
     return None
 
-# ==================== VIETQR & PAYMENT ====================
+# ==================== VIETQR & PAYMENT (giữ nguyên) ====================
 def generate_tx_code():
     return "BOT HDX " + ''.join(random.choices(string.ascii_uppercase, k=8))
 
@@ -709,10 +747,8 @@ def process_addacc_photos(user_id, photo_ids, chat_id):
         except Exception as e:
             print(f"Download photo error: {e}")
 
-    # Gửi lên web server
     code = add_custom_account(info["username"], info["password"], info["price"], temp_files)
 
-    # Xoá file tạm
     for f in temp_files:
         try:
             os.remove(f)
@@ -724,7 +760,6 @@ def process_addacc_photos(user_id, photo_ids, chat_id):
     else:
         bot.send_message(chat_id, "❌ Lỗi khi thêm acc lên server.")
 
-# ----- Lệnh /lenhadmin -----
 @bot.message_handler(commands=["lenhadmin"])
 def lenhadmin_cmd(message):
     if message.from_user.id != ADMIN_CHAT_ID:
@@ -741,7 +776,6 @@ def lenhadmin_cmd(message):
     )
     bot.reply_to(message, text)
 
-# ----- Lệnh /addmoney -----
 @bot.message_handler(commands=["addmoney"])
 def addmoney_cmd(message):
     if message.from_user.id != ADMIN_CHAT_ID:
@@ -762,13 +796,11 @@ def addmoney_cmd(message):
         bot.reply_to(message, "❌ Số tiền phải dương.")
         return
 
-    # Kiểm tra user tồn tại
     user = get_user(user_id)
     if not user:
         bot.reply_to(message, "❌ User không tồn tại trong hệ thống.")
         return
 
-    # Cộng tiền qua API
     new_balance = update_balance(user_id, amount)
     if new_balance is None:
         bot.reply_to(message, "❌ Lỗi cập nhật số dư.")
@@ -785,7 +817,6 @@ def addmoney_cmd(message):
     )
     bot.reply_to(message, notify_msg)
 
-# ----- Lệnh /stats -----
 @bot.message_handler(commands=["stats"])
 def stats_cmd(message):
     if message.from_user.id != ADMIN_CHAT_ID:
@@ -801,7 +832,13 @@ def stats_cmd(message):
     )
     bot.reply_to(message, text)
 
-# ==================== KHỞI ĐỘNG ====================
+# ==================== KHỞI ĐỘNG BOT & FLASK ====================
 if __name__ == "__main__":
-    print("💎 Bot VIP đã sẵn sàng (API mode)!")
-    bot.infinity_polling()
+    # Khởi động Flask web server trong thread riêng
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+    print("🌐 Flask keep-alive server started on port", os.environ.get('PORT', 5000))
+
+    print("💎 Bot VIP đã sẵn sàng (API mode, tích hợp Flask)!")
+    # Bắt đầu polling Telegram (chặn main thread)
+    bot.infinity_polling(timeout=60, long_polling_timeout=30)
